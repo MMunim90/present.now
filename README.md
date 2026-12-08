@@ -1,6 +1,6 @@
 # present.now
 
-A frontend-only, single-page visual content & presentation workspace. Drop in text, images, video, code, output, and graph boxes onto a canvas, arrange them freely, and export the result as a PDF, PPTX, or DOCX — all without a backend. Everything lives in your browser (`localStorage` for document state, `IndexedDB` for images/video).
+A frontend-only, single-page visual content & presentation workspace. Drop in text, images, video, code, output, and graph boxes onto a canvas, arrange them freely, and save the whole project as a single portable `.present` file you can share and import again — all without a backend. Everything lives in your browser (`localStorage` for document state, `IndexedDB` for images/video).
 
 ## Features
 
@@ -18,8 +18,8 @@ A frontend-only, single-page visual content & presentation workspace. Drop in te
 - **Undo/redo** — `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`), including for adds, deletes, moves, resizes, edits, and copies.
 - **Keyboard shortcuts** — `Ctrl+S` save, `Ctrl+D` duplicate, `Delete` remove selected, `Esc` deselect/exit expand — all suppressed while typing in a text field so native editing is never broken.
 - **Light/dark theme**, persisted locally. Graphs recolor live when the theme changes.
-- **Local document manager** — save, open, rename, and delete documents, all stored in `localStorage`.
-- **Export** — PDF (canvas snapshot), PPTX (single slide, boxes mapped to shapes/text/images), DOCX (reading-order text/code/images). Individual graphs can also be exported on their own as PNG (all graph types) or SVG (function graphs).
+- **Local document manager** — save, open, rename, and delete documents, all stored in `localStorage`, plus **Import project** for `.present` files.
+- **Project files (`.present`)** — **Export** saves the entire project (every box and setting, plus the real image/video files) as one `.present` file. **Import project** (in the document manager) restores it as a normal, editable document — on the same or any other computer or browser. See [The `.present` file format](#the-present-file-format). Individual graphs can still be exported on their own as PNG (all graph types) or SVG (function graphs).
 - **Autosave** with a visible "Saving… / Saved locally" indicator (debounced, so it doesn't hammer `localStorage` on every keystroke).
 - Fully responsive, accessible (labeled icon buttons, tooltips, keyboard-navigable dialogs, visible focus states).
 
@@ -31,9 +31,9 @@ A frontend-only, single-page visual content & presentation workspace. Drop in te
 - **react-simple-code-editor** + **prismjs** for the code box
 - **chart.js** + **react-chartjs-2** for statistical charts in the graph box (lazy-loaded)
 - A hand-written, `eval`-free expression parser and SVG plotter for function graphs (no extra dependency)
-- **html2canvas** + **jspdf** for PDF export
-- **pptxgenjs** for PPTX export
-- **docx** + **file-saver** for DOCX export (`file-saver` is also used for graph PNG/SVG downloads)
+- **jszip** for reading and writing `.present` packages (lazy-loaded — only fetched when you export or import)
+- **file-saver** for downloads (`.present` files and graph PNG/SVG)
+- **html2canvas**, **jspdf**, **pptxgenjs**, **docx** — kept from the earlier PDF/PPTX/DOCX exporters, which are no longer reachable from the UI (see [Known limitations](#known-limitations))
 - Plain `IndexedDB` (via a tiny hand-written wrapper) for image/video binary storage
 - Plain `localStorage` for document JSON and settings
 
@@ -86,7 +86,8 @@ src/
     graph/      StatChart (lazy Chart.js renderer), MathPlot (SVG function plotter),
                 GraphDataEditor, GraphStyleEditor, fields (form primitives)
     editor/     TextEditor (formatting toolbar), CodeEditor (Prism-powered)
-    dialogs/    ConfirmDialog, ExportDialog, DocumentDialog
+    dialogs/    ConfirmDialog, ExportDialog (one-click .present export with progress),
+                DocumentDialog (document list + Import project)
     ui/         Tooltip, IconButton, Dropdown
     ErrorBoundary.jsx
   hooks/
@@ -97,7 +98,9 @@ src/
                              box CRUD, autosave, undo/redo wiring)
   services/
     storage/    documentStorage.js, settingsStorage.js, mediaStorage.js
-    export/     exportPdf.js, exportPptx.js, exportDocx.js
+    package/    presentFormat.js (constants, errors, naming), documentSchema.js (validation of
+                untrusted files), exportPresent.js, importPresent.js, migrations.js
+    export/     exportPdf.js, exportPptx.js, exportDocx.js  (legacy, no longer used by the UI)
   utils/
     ids.js, formatting.js, factories.js (data model + box factories),
     video.js, exportHelpers.js, canvasSize.js (content-aware canvas sizing),
@@ -160,21 +163,64 @@ Switching chart type keeps your data when the types share a data shape (e.g. bar
 - Saves are **debounced** (500ms after the last change) and surfaced in the header as "Saving… / Saved locally / Save failed".
 - Corrupted or missing local data never crashes the app — `documentStorage`/`settingsStorage` catch JSON parse errors and fall back to sensible defaults, and a top-level `ErrorBoundary` catches any unexpected render error.
 
-## Export approach
+## The `.present` file format
 
-- **PDF** — `html2canvas` rasterizes the live canvas page DOM node, then `jspdf` drops that image into a single A4 page (auto portrait/landscape based on aspect ratio).
-- **PPTX** — `pptxgenjs` builds one 16:9 slide and maps every box's pixel position/size (proportional to the page width) onto slide coordinates: text boxes become native PPT text boxes (with formatting), images are embedded as base64, code/output boxes become styled rectangles with monospace text, and video boxes become either an embedded local video, an online YouTube embed, or a text link.
-- **DOCX** — the `docx` library builds a top-to-bottom, left-to-right reading-order document: text boxes become styled paragraphs, code/output boxes become shaded monospace paragraphs, images are embedded directly, and videos are represented as a link/note (DOCX can't embed a `<video>` player).
-- **Individual graphs** — each graph box has its own PNG export (and SVG for function graphs) in its toolbar, independent of the document exports above.
+A `.present` file is a ZIP archive with a custom extension. It contains the **complete project** and does not depend on the browser it was created in.
 
-Because true 1:1 fidelity across a free-form canvas, slides, and a linear document isn't possible, exports prioritize **preserving all content and reasonable structure** over pixel-perfect layout replication.
+```text
+My-Project.present
+├── manifest.json          format id + version, app info, document id/name, counts, asset table
+├── document.json          { "document": {...}, "view": { "canvasZoom" }, "appearance": { "theme" } }
+└── assets/
+    ├── images/asset-0001.png     real binary files, byte-identical to what was uploaded
+    ├── images/asset-0002.jpg
+    └── videos/asset-0003.webm
+```
+
+```json
+{
+  "format": "present-now",
+  "formatVersion": 1,
+  "application": "Present.now",
+  "createdAt": "2026-01-01T12:00:00.000Z",
+  "documentId": "…",
+  "documentName": "My Project",
+  "contents": { "boxes": 9, "connections": 3, "assets": 3 },
+  "assets": [{ "id": "asset-0001", "path": "assets/images/asset-0001.png", "mimeType": "image/png", "size": 27971, "kind": "image", "name": "diagram.png" }]
+}
+```
+
+- **Everything is included.** `document.json` is a verbatim copy of the whole document: every box and its content/formatting, positions, sizes, rotation, locks, zoom, video loop, graph data and expressions, connections and their connection points, stacking order — plus the canvas zoom and app theme at export time. Because the document is copied as a whole (not property by property), future box properties are included automatically. The canvas size is derived from the boxes, so there is nothing separate to store.
+- **Media travel as real files.** Images and videos live in IndexedDB under browser-specific ids. On export those ids are replaced by stable package ids (`content.mediaId` → `content.assetId`) and the bytes are written to `assets/` — no Base64 in JSON, no quality loss. A file used by several boxes is stored once. Media is stored uncompressed (`STORE`) because it is already compressed.
+- **Versioned.** `formatVersion` is validated on import; newer files are rejected with a clear message, and `src/services/package/migrations.js` is the place to add an upgrade step when the format changes.
+
+### Export
+
+Clicking **Export** immediately starts the export (there is nothing to choose), shows progress, and downloads a single `<document-name>.present` file. The filename is sanitised (illegal characters removed, Unicode kept); the document's own name is never changed. If a box refers to media that no longer exists in the browser, the export still succeeds and tells you.
+
+### Import
+
+**Open document → Import project** picks a `.present` file. The import is **validate first, write second**:
+
+1. Checks the extension, that it is a readable ZIP (with checksum verification), `manifest.json`, the format identifier and version, `document.json`, the asset table, and that every media file the project uses is present with the right size.
+2. Only then writes anything: media are stored under **fresh ids**, and the project is saved as a **new document** with a new id and a unique name (`My Project`, `My Project (2)`, …). Nothing existing is ever overwritten, and importing the same file twice yields two independent projects.
+3. If anything fails part-way (for example the browser is out of storage), everything written so far is rolled back.
+4. The imported project opens as a normal editable document, with its canvas zoom and theme restored.
+
+Errors are shown in plain language (wrong file type, damaged or incomplete file, not a Present.now project, newer format version, missing media, …) and never crash the app.
+
+### Security of imported files
+
+Imported files are untrusted. They are parsed as data only — nothing is ever executed — and deep-sanitised: `__proto__`/`constructor`/`prototype` keys are dropped, depth and size are capped (package ≤ 1 GB, each media file ≤ 250 MB, bounded box/connection counts), asset paths must match a strict `assets/<images|videos|other>/…` pattern, video links must be `http(s)`, and a box missing fields the canvas depends on is repaired with defaults. Graph expressions stay inert text until the app's own safe parser (no `eval`) evaluates them.
 
 ## Known limitations
 
 - This is a genuinely frontend-only app — there is no sync between devices/browsers. Clearing site data / browser storage will remove all saved documents and media.
 - Large images/videos are capped (15MB / 60MB respectively) to keep `IndexedDB` usage reasonable; there's no compression pipeline.
-- PPTX/DOCX export of video is best-effort: local videos are embedded where possible, but playback support for embedded video varies by version of PowerPoint/Word; non-YouTube URLs export as a text link.
-- The PPTX and DOCX exporters don't include graph boxes yet; export a graph on its own as PNG/SVG from its toolbar. The PDF export is a snapshot of the canvas.
+- PDF, PPTX and DOCX export have been replaced by the `.present` format. The old exporters (`src/services/export/`) and their packages (`html2canvas`, `jspdf`, `pptxgenjs`, `docx`) are still in the project but unused by the UI; `GraphBox` still imports `sanitizeFilename` from `exportPdf.js`, so move that helper before deleting them.
+- Importing always creates a **new** document (it never merges into or replaces an existing one), and applies the theme stored in the file.
+- Canvas zoom is a view setting that is saved *in the `.present` file* only; it is not persisted in the browser between visits.
+- Import and export hold the package in browser memory, so very large projects are limited by available RAM (hard limits: 1 GB package, 250 MB per media file).
 - Graph SVG export is available for function graphs only; Chart.js (statistical charts) can't produce SVG, so those export as PNG.
 - Function graphs plot `y = f(x)` only (no implicit equations, parametric curves, or piecewise definitions).
 - The "Output" box is manually editable only — the app does not execute user code in the browser (by design, for security).
@@ -186,5 +232,5 @@ Because true 1:1 fidelity across a free-form canvas, slides, and a linear docume
 2. **Component** — create `src/components/boxes/YourBox.jsx`. Wrap your content in `<BaseBox box={box} pageRef={pageRef} extraControls={...} secondaryToolbar={...}>...</BaseBox>` — `BaseBox` gives you selection, drag, resize, zoom, expand, copy, and delete for free. `GraphBox.jsx` is a good reference for a box with its own tabs/editor, lazy-loaded heavy dependency, and per-box export.
 3. **Register it** — add `yourtype: YourBox` to `BOX_COMPONENTS` in `src/components/canvas/Canvas.jsx`.
 4. **Add-box menu** — add an entry to `OPTIONS` in `src/components/layout/AddBoxMenu.jsx` (label, description, icon).
-5. **Exports (optional)** — extend `exportToPdf`/`exportToPptx`/`exportToDocx` in `src/services/export/` if the new type needs special handling beyond a generic snapshot (the graph box doesn't yet, which is why PPTX/DOCX skip it).
-6. **Media (optional)** — if your box stores binary data, use `saveMedia`/`getMedia`/`deleteMedia` from `src/services/storage/mediaStorage.js` and reference the returned id from `box.content.mediaId`, following the pattern in `ImageBox.jsx`.
+5. **`.present` files (usually nothing to do)** — the whole box object is exported/imported automatically, so new box properties are included. If your canvas component dereferences fields without guarding them, add a rule for your type to `TYPE_RULES` in `src/services/package/documentSchema.js` so a damaged file can't crash it.
+6. **Media (optional)** — if your box stores binary data, use `saveMedia`/`getMedia`/`deleteMedia` from `src/services/storage/mediaStorage.js` and reference the returned id from `box.content.mediaId`, following the pattern in `ImageBox.jsx`. Any box with a `content.mediaId` is packaged into `.present` files automatically.
